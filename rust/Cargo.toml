@@ -1,0 +1,14 @@
+[package]
+name = "vibing-sweep"
+version = "0.2.0"
+edition = "2024"
+description = "Fast, safe macOS developer-storage inspection and cleanup"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+rayon = "1.10"
+ratatui = "0.29"
+crossterm = "0.28"
+walkdir = "2.5"
