@@ -344,20 +344,20 @@ Do not build a new scanner from scratch unless the existing implementation canno
 
 ### Must have
 
-- [ ] `vibing-sweep` opens a persistent Textual interface.
-- [ ] Sidebar with all existing scanner categories.
-- [ ] Disk usage overview using real filesystem measurements.
-- [ ] Visible scanning loaders, current paths, counters, and operation statuses.
-- [ ] File and directory explorer with recursive navigation.
-- [ ] Listings sorted by size descending.
-- [ ] Full path and size visible during inspection.
-- [ ] Multi-selection across directories and categories.
-- [ ] Global cleanup queue with total selected size.
-- [ ] Safe deletion with explicit confirmation and per-item results.
-- [ ] Rescan and UI refresh without restarting.
-- [ ] Keyboard-first navigation.
-- [ ] Responsive terminal layout with consistent icons.
-- [ ] Existing Typer commands continue working.
+- [x] `vibing-sweep` opens a persistent Ratatui interface.
+- [x] Sidebar with all existing scanner categories.
+- [x] Disk usage overview using real filesystem measurements.
+- [x] Visible scanning loaders, current paths, counters, and operation statuses.
+- [x] File and directory explorer with recursive navigation.
+- [x] Listings sorted by size descending.
+- [x] Full path and size visible during inspection.
+- [x] Multi-selection across directories and categories.
+- [x] Global cleanup queue with total selected size.
+- [x] Safe deletion with explicit confirmation and per-item results.
+- [x] Rescan and UI refresh without restarting.
+- [x] Keyboard-first navigation.
+- [x] Responsive terminal layout with consistent icons.
+- [x] Existing Typer commands continue working from `legacy/python/`.
 
 ### Out of scope for MVP
 

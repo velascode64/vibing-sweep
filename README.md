@@ -15,8 +15,9 @@ Mac storage is painful, especially when the hardware is expensive. With vibecodi
 
 ## Development
 
-The active implementation is Rust and currently covers the performance-critical
-inventory scanner. Build and run it from `rust/`:
+The active implementation is Rust. It provides the interactive Ratatui cleanup
+workflow and the performance-critical inventory scanner. Build and run it from
+`rust/`:
 
 ```bash
 cd rust
@@ -57,8 +58,9 @@ cd rust
 cargo run --release -- inventory --root "$HOME/Downloads" --minimum-mb 512 --limit 20
 ```
 
-The Rust implementation is read-only at this stage. Cleanup actions will be
-ported only after their path-protection and confirmation rules are tested.
+The Rust TUI queues selected artifacts, confirms cleanup, permanently removes
+only explicitly safe rebuildable caches, and moves review items to macOS Trash.
+System-managed Simulator assets and Docker Desktop internals are protected.
 
 ## Safety Disclosure
 This script can delete important files if you use it carelessly. Read every line, understand what it does, and use the dry-run option first. If anything is unclear, ask an agent to explain what is happening before you run it on your system.

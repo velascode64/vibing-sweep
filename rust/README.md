@@ -1,8 +1,8 @@
 # Vibing Sweep (Rust)
 
-This directory contains the replacement implementation. It starts with the
-performance-critical inventory scanner: a parallel filesystem walk with a
-bounded top-K result set, so it does not retain every discovered file in RAM.
+This directory contains the active implementation: an interactive Ratatui
+cleanup TUI plus a parallel inventory scanner with bounded top-K results, so it
+does not retain every discovered file in RAM.
 
 ```sh
 cargo run --release
@@ -14,4 +14,4 @@ and `Q` for navigation, queueing, cleanup, refresh, sorting, dashboard, queue,
 and quit respectively.
 
 The Python/Textual implementation remains available under `../legacy/python/`
-while feature parity is completed.
+as a behavior reference.

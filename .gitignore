@@ -8,4 +8,10 @@ __pycache__/
 bigfiles.txt
 
 # Cargo build products (includes release/.fingerprint).
-rust/target/
+target/
+
+# Rust/editor and local runtime artifacts.
+*.rs.bk
+*.log
+.idea/
+.vscode/

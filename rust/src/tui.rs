@@ -71,6 +71,14 @@ enum ScanEvent {
     Error(String),
     Done,
 }
+
+enum CleanupEvent {
+    Progress(String),
+    Done {
+        results: Vec<(PathBuf, String, bool)>,
+        recovered: Option<u64>,
+    },
+}
 impl Item {
     fn name(&self) -> String {
         if let Some(label) = &self.label {
@@ -96,6 +104,13 @@ struct Category {
     sources: Vec<Source>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DiskUsage {
+    total: u64,
+    used: u64,
+    free: u64,
+}
+
 #[derive(Clone, Debug)]
 enum Screen {
     Dashboard,
@@ -103,6 +118,7 @@ enum Screen {
     Queue,
     Confirm,
     Results,
+    Cleaning,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +170,8 @@ struct App {
     help_open: bool,
     cleanup_results: Vec<String>,
     recovered: Option<u64>,
+    disk: Option<DiskUsage>,
+    cleanup_rx: Option<Receiver<CleanupEvent>>,
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -178,6 +196,7 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(
     app.scan_dashboard();
     loop {
         app.receive_scan();
+        app.receive_cleanup();
         terminal.draw(|frame| render(frame, &app))?;
         if !event::poll(Duration::from_millis(80))? {
             continue;
@@ -218,6 +237,12 @@ impl App {
                     source(
                         "Simulator Devices",
                         home.join("Library/Developer/CoreSimulator/Devices"),
+                    ),
+                    source(
+                        "Managed Simulator Runtimes (protected)",
+                        PathBuf::from(
+                            "/System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime",
+                        ),
                     ),
                 ],
             },
@@ -287,35 +312,110 @@ impl App {
             help_open: false,
             cleanup_results: Vec::new(),
             recovered: None,
+            disk: disk_usage(&home),
+            cleanup_rx: None,
         }
     }
     fn scan_dashboard(&mut self) {
         self.cancel_active_scan();
-        self.loading = false;
+        self.loading = true;
         self.history.clear();
-        self.items = self
-            .categories
-            .iter()
-            .map(|category| Item {
-                label: Some(category.name.clone()),
-                path: category
-                    .sources
-                    .first()
-                    .map(|source| source.path.clone())
-                    .unwrap_or_default(),
-                size: 0,
-                class: Classification::Review,
-                is_dir: true,
-                modified: None,
-                git_info: None,
-            })
-            .collect();
-        self.status = "Choose a category".into();
+        self.filter.clear();
+        self.filtering = false;
+        self.items.clear();
+        self.disk = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| disk_usage(&home));
+        self.status = "Scanning storage overview…".into();
         self.cursor = 0;
+        let categories = self.categories.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancel_scan = Some(Arc::clone(&cancelled));
+        thread::spawn(move || {
+            let mut directories = 0;
+            let mut bytes = 0;
+            for category in categories {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                if category.name == "Docker" {
+                    let path = category
+                        .sources
+                        .first()
+                        .map(|source| source.path.clone())
+                        .unwrap_or_default();
+                    directories += 1;
+                    let _ = tx.send(ScanEvent::Item(Item {
+                        label: Some(category.name),
+                        path: path.clone(),
+                        size: 0,
+                        class: Classification::Protected,
+                        is_dir: true,
+                        modified: None,
+                        git_info: None,
+                    }));
+                    let _ = tx.send(ScanEvent::Progress {
+                        path,
+                        files: 0,
+                        directories,
+                        bytes,
+                    });
+                    continue;
+                }
+                let mut total = 0;
+                let mut first = PathBuf::new();
+                for source in category.sources {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if first.as_os_str().is_empty() {
+                        first = source.path.clone();
+                    }
+                    if !source.path.exists() {
+                        continue;
+                    }
+                    if let Ok(Some(item)) = item_for(source.path.clone(), &cancelled) {
+                        total += item.size;
+                    }
+                }
+                directories += 1;
+                bytes += total;
+                let _ = tx.send(ScanEvent::Item(Item {
+                    label: Some(category.name),
+                    path: first.clone(),
+                    size: total,
+                    class: Classification::Review,
+                    is_dir: true,
+                    modified: None,
+                    git_info: None,
+                }));
+                let _ = tx.send(ScanEvent::Progress {
+                    path: first,
+                    files: 0,
+                    directories,
+                    bytes,
+                });
+            }
+            let _ = tx.send(ScanEvent::Done);
+        });
     }
     fn scan_category(&mut self, category_name: String) {
         if category_name == "Docker" {
             self.scan_docker();
+            return;
+        }
+        if category_name == "Python" {
+            self.scan_python_artifacts();
+            return;
+        }
+        if category_name == "Repositories" {
+            self.scan_repositories();
+            return;
+        }
+        if category_name == "Large Files" {
+            self.scan_large_files();
             return;
         }
         let Some(category) = self
@@ -328,6 +428,8 @@ impl App {
         };
         self.cancel_active_scan();
         self.loading = true;
+        self.filter.clear();
+        self.filtering = false;
         self.items.clear();
         self.cursor = 0;
         self.scan_files = 0;
@@ -384,6 +486,8 @@ impl App {
     fn scan_docker(&mut self) {
         self.cancel_active_scan();
         self.loading = true;
+        self.filter.clear();
+        self.filtering = false;
         self.items.clear();
         self.cursor = 0;
         self.status = "Inspecting Docker using docker system df…".into();
@@ -427,9 +531,192 @@ impl App {
             path: PathBuf::from("docker system df"),
         };
     }
+    fn scan_python_artifacts(&mut self) {
+        self.scan_named_directories("Python", |path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(".venv" | "venv" | "env" | "__pycache__")
+            )
+        });
+    }
+    fn scan_repositories(&mut self) {
+        self.scan_named_directories("Repositories", |path| path.join(".git").exists());
+    }
+    fn scan_named_directories<F>(&mut self, category: &str, matches: F)
+    where
+        F: Fn(&Path) -> bool + Send + 'static,
+    {
+        self.cancel_active_scan();
+        self.loading = true;
+        self.filter.clear();
+        self.filtering = false;
+        self.items.clear();
+        self.cursor = 0;
+        self.scan_files = 0;
+        self.scan_directories = 0;
+        self.scan_bytes = 0;
+        self.status = format!("Finding {category} artifacts…");
+        let root = self
+            .categories
+            .iter()
+            .find(|entry| entry.name == category)
+            .and_then(|entry| entry.sources.first())
+            .map(|source| source.path.clone())
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancel_scan = Some(Arc::clone(&cancelled));
+        let title = category.to_owned();
+        let display_root = root.clone();
+        thread::spawn(move || {
+            let mut files = 0;
+            let mut directories = 0;
+            let mut bytes = 0;
+            for entry in WalkDir::new(&root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| !entry.file_name().to_string_lossy().starts_with(".git"))
+            {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let _ = tx.send(ScanEvent::Error(error.to_string()));
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_dir() {
+                    files += 1;
+                    continue;
+                }
+                directories += 1;
+                let path = entry.path();
+                if !matches(path) {
+                    continue;
+                }
+                match item_for(path.to_path_buf(), &cancelled) {
+                    Ok(Some(item)) => {
+                        bytes += item.size;
+                        let current = item.path.clone();
+                        let _ = tx.send(ScanEvent::Item(item));
+                        let _ = tx.send(ScanEvent::Progress {
+                            path: current,
+                            files,
+                            directories,
+                            bytes,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(ScanEvent::Error(error.to_string()));
+                    }
+                }
+            }
+            let _ = tx.send(ScanEvent::Done);
+        });
+        self.screen = Screen::Browse {
+            category: title,
+            path: display_root,
+        };
+    }
+    fn scan_large_files(&mut self) {
+        self.cancel_active_scan();
+        self.loading = true;
+        self.filter.clear();
+        self.filtering = false;
+        self.items.clear();
+        self.cursor = 0;
+        self.scan_files = 0;
+        self.scan_directories = 0;
+        self.scan_bytes = 0;
+        self.status = "Scanning files at least 512 MB…".into();
+        let roots = self
+            .categories
+            .iter()
+            .find(|category| category.name == "Large Files")
+            .map(|category| {
+                category
+                    .sources
+                    .iter()
+                    .map(|source| source.path.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancel_scan = Some(Arc::clone(&cancelled));
+        thread::spawn(move || {
+            let minimum = 512 * 1024 * 1024;
+            let mut files = 0;
+            let mut directories = 0;
+            let mut bytes = 0;
+            for root in roots {
+                for entry in WalkDir::new(&root).follow_links(false).into_iter() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        let _ = tx.send(ScanEvent::Done);
+                        return;
+                    }
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            let _ = tx.send(ScanEvent::Error(error.to_string()));
+                            continue;
+                        }
+                    };
+                    if entry.file_type().is_dir() {
+                        directories += 1;
+                        continue;
+                    }
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    files += 1;
+                    let metadata = match entry.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            let _ = tx.send(ScanEvent::Error(error.to_string()));
+                            continue;
+                        }
+                    };
+                    bytes += metadata.len();
+                    if metadata.len() >= minimum {
+                        let path = entry.into_path();
+                        let _ = tx.send(ScanEvent::Item(Item {
+                            label: None,
+                            class: classify(&path),
+                            path: path.clone(),
+                            size: metadata.len(),
+                            is_dir: false,
+                            modified: metadata.modified().ok(),
+                            git_info: None,
+                        }));
+                    }
+                    if files % 200 == 0 {
+                        let _ = tx.send(ScanEvent::Progress {
+                            path: root.clone(),
+                            files,
+                            directories,
+                            bytes,
+                        });
+                    }
+                }
+            }
+            let _ = tx.send(ScanEvent::Done);
+        });
+        self.screen = Screen::Browse {
+            category: "Large Files".into(),
+            path: PathBuf::from("Downloads + developer-projects"),
+        };
+    }
     fn scan_path(&mut self, category: String, path: PathBuf) {
         self.cancel_active_scan();
         self.loading = true;
+        self.filter.clear();
+        self.filtering = false;
         self.status = format!("Scanning {}…", path.display());
         self.cursor = 0;
         self.items.clear();
@@ -579,6 +866,9 @@ impl App {
         if matches!(self.screen, Screen::Confirm) {
             return self.confirm_key(key);
         }
+        if matches!(self.screen, Screen::Cleaning) {
+            return Ok(key == KeyCode::Char('q'));
+        }
         if matches!(self.screen, Screen::Results) {
             if matches!(key, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('b')) {
                 self.show_queue();
@@ -631,6 +921,7 @@ impl App {
                 Screen::Dashboard => self.scan_dashboard(),
                 Screen::Queue => self.show_queue(),
                 Screen::Results => self.show_queue(),
+                Screen::Cleaning => {}
                 Screen::Confirm => {}
             },
             KeyCode::Enter => self.open(),
@@ -725,8 +1016,7 @@ impl App {
     fn confirm_key(&mut self, key: KeyCode) -> Result<bool> {
         match key {
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.delete_queue()?;
-                self.screen = Screen::Results;
+                self.start_cleanup();
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.screen = Screen::Queue;
@@ -743,8 +1033,8 @@ impl App {
         };
         match self.screen.clone() {
             Screen::Dashboard => {
-                if let Some(category) = self.categories.get(self.cursor) {
-                    self.scan_category(category.name.clone());
+                if let Some(name) = self.selected().map(Item::name) {
+                    self.scan_category(name);
                 }
             }
             Screen::Browse { category, path } if item.is_dir => {
@@ -800,58 +1090,98 @@ impl App {
             _ => {}
         }
     }
-    fn delete_queue(&mut self) -> Result<()> {
+    fn start_cleanup(&mut self) {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
-        let before = free_space(&home);
-        self.cleanup_results.clear();
         let targets: Vec<_> = self.queue.values().cloned().collect();
-        let mut completed = Vec::new();
-        for item in targets {
-            let result = (|| -> Result<String> {
-                let class = validate_delete_target(&item.path, &home)?;
-                let current_size = path_size(&item.path)?;
-                if current_size != item.size {
-                    anyhow::bail!(
-                        "size changed since selection (was {}, now {})",
-                        human(item.size),
-                        human(current_size)
+        self.cleanup_results.clear();
+        self.status = format!("Cleaning 0/{}…", targets.len());
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_rx = Some(rx);
+        self.screen = Screen::Cleaning;
+        thread::spawn(move || {
+            let total = targets.len();
+            let before = free_space(&home);
+            let mut results = Vec::new();
+            for (index, item) in targets.into_iter().enumerate() {
+                let _ = tx.send(CleanupEvent::Progress(format!(
+                    "Cleaning {}/{}: {}",
+                    index + 1,
+                    total,
+                    item.path.display()
+                )));
+                let result = cleanup_item(&item, &home);
+                match result {
+                    Ok(message) => results.push((item.path, message, true)),
+                    Err(error) => results.push((item.path, error.to_string(), false)),
+                }
+            }
+            let recovered = before
+                .zip(free_space(&home))
+                .map(|(before, after)| after.saturating_sub(before));
+            let _ = tx.send(CleanupEvent::Done { results, recovered });
+        });
+    }
+    fn receive_cleanup(&mut self) {
+        let events: Vec<_> = self
+            .cleanup_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                CleanupEvent::Progress(status) => self.status = status,
+                CleanupEvent::Done { results, recovered } => {
+                    for (path, message, success) in results {
+                        self.cleanup_results.push(format!(
+                            "{} {}",
+                            if success { "✓" } else { "✗" },
+                            message
+                        ));
+                        if success {
+                            self.queue.remove(&path);
+                        }
+                    }
+                    self.recovered = recovered;
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    self.disk = disk_usage(&home);
+                    self.status = format!(
+                        "Cleanup complete · {} item(s) processed",
+                        self.cleanup_results.len()
                     );
+                    self.cleanup_rx = None;
+                    self.screen = Screen::Results;
+                    break;
                 }
-                if class == Classification::Safe {
-                    remove(&item.path)?;
-                    Ok(format!("Deleted permanently: {}", item.path.display()))
-                } else {
-                    let trash = home.join(".Trash");
-                    fs::create_dir_all(&trash)?;
-                    let dest = available_trash_path(&trash, &item.name());
-                    fs::rename(&item.path, &dest)
-                        .with_context(|| format!("move {} to Trash", item.path.display()))?;
-                    Ok(format!("Moved to Trash: {}", item.path.display()))
-                }
-            })();
-            match result {
-                Ok(message) => {
-                    completed.push(item.path.clone());
-                    self.cleanup_results.push(format!("✓ {message}"));
-                }
-                Err(error) => self
-                    .cleanup_results
-                    .push(format!("✗ {} — {error}", item.path.display())),
             }
         }
-        for path in completed {
-            self.queue.remove(&path);
-        }
-        self.recovered = before
-            .zip(free_space(&home))
-            .map(|(before, after)| after.saturating_sub(before));
-        self.status = format!(
-            "Cleanup complete · {} item(s) processed",
-            self.cleanup_results.len()
+    }
+}
+
+fn cleanup_item(item: &Item, home: &Path) -> Result<String> {
+    let class = validate_delete_target(&item.path, home)?;
+    let current_size = path_size(&item.path)?;
+    if current_size != item.size {
+        anyhow::bail!(
+            "{} — size changed since selection (was {}, now {})",
+            item.path.display(),
+            human(item.size),
+            human(current_size)
         );
-        Ok(())
+    }
+    if class == Classification::Safe {
+        remove(&item.path)?;
+        Ok(format!("Deleted permanently: {}", item.path.display()))
+    } else {
+        let trash = home.join(".Trash");
+        fs::create_dir_all(&trash)?;
+        let dest = available_trash_path(&trash, &item.name());
+        fs::rename(&item.path, &dest)
+            .with_context(|| format!("move {} to Trash", item.path.display()))?;
+        Ok(format!("Moved to Trash: {}", item.path.display()))
     }
 }
 
@@ -872,6 +1202,22 @@ fn free_space(path: &Path) -> Option<u64> {
         .parse::<u64>()
         .ok()
         .map(|kilobytes| kilobytes * 1024)
+}
+
+fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    let output = Command::new("df").arg("-kP").arg(path).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .nth(1)?
+        .to_owned();
+    let columns: Vec<_> = line.split_whitespace().collect();
+    let total = columns.get(1)?.parse::<u64>().ok()? * 1024;
+    let used = columns.get(2)?.parse::<u64>().ok()? * 1024;
+    let free = columns.get(3)?.parse::<u64>().ok()? * 1024;
+    Some(DiskUsage { total, used, free })
 }
 
 fn validate_delete_target(path: &Path, home: &Path) -> Result<Classification> {
@@ -999,7 +1345,9 @@ fn classify(path: &Path) -> Classification {
         Classification::Protected
     } else if text.contains("/Library/Caches/")
         || text.contains("/DerivedData/")
+        || text.contains("/CoreSimulator/Caches/")
         || text.contains("/.gradle/caches")
+        || text.contains("/.gradle/wrapper/dists")
         || text.contains("/.android/cache")
         || text.ends_with("__pycache__")
     {
@@ -1047,10 +1395,22 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
             Constraint::Length(3),
         ])
         .split(area);
+    let disk = app
+        .disk
+        .map(|disk| {
+            format!(
+                "Mac Storage  {} / {} used · {} free",
+                human(disk.used),
+                human(disk.total),
+                human(disk.free)
+            )
+        })
+        .unwrap_or_else(|| "Mac Storage  unavailable".to_owned());
     frame.render_widget(
         Paragraph::new(Line::from(format!(
-            "🧹 VIBING SWEEP   • {}\nMac Storage explorer   • Queue: {} item(s), {}\n{}",
+            "🧹 VIBING SWEEP   • {}\n{}   • Queue: {} item(s), {}\n{}",
             if app.loading { "Scanning" } else { "Ready" },
+            disk,
             app.queue.len(),
             human(app.queue.values().map(|item| item.size).sum()),
             if app.loading {
@@ -1096,6 +1456,7 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         Screen::Queue => "Cleanup queue".to_owned(),
         Screen::Confirm => "Confirm cleanup".to_owned(),
         Screen::Results => "Cleanup results".to_owned(),
+        Screen::Cleaning => "Cleaning selected items".to_owned(),
     };
     render_explorer(frame, app, body[1], &title);
     let footer = if matches!(app.screen, Screen::Confirm) {
@@ -1113,6 +1474,9 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     }
     if matches!(app.screen, Screen::Results) {
         render_results(frame, app);
+    }
+    if matches!(app.screen, Screen::Cleaning) {
+        render_cleaning(frame, app);
     }
     if app.help_open {
         render_help(frame);
@@ -1170,6 +1534,11 @@ fn render_results(frame: &mut ratatui::Frame, app: &App) {
         ),
         area,
     );
+}
+fn render_cleaning(frame: &mut ratatui::Frame, app: &App) {
+    let area = centered(frame.area(), 78, 8);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(format!("🗑 Cleaning selected items…\n\n{}\n\nPlease wait; results will appear when cleanup completes.", app.status)).block(Block::default().borders(Borders::ALL).title("Cleanup in progress")), area);
 }
 fn render_explorer(
     frame: &mut ratatui::Frame,
@@ -1257,6 +1626,7 @@ fn render_table(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
     fn classification_never_marks_system_or_docker_storage_safe() {
@@ -1272,6 +1642,12 @@ mod tests {
         );
         assert_eq!(
             classify(Path::new("/Users/test/Library/Caches/example")),
+            Classification::Safe
+        );
+        assert_eq!(
+            classify(Path::new(
+                "/Users/test/Library/Developer/CoreSimulator/Caches/data"
+            )),
             Classification::Safe
         );
     }
@@ -1298,5 +1674,18 @@ mod tests {
         assert_eq!(app.visible_indices(), vec![0]);
         app.filter = "missing".into();
         assert!(app.visible_indices().is_empty());
+    }
+
+    #[test]
+    fn renders_main_layout_in_a_terminal_buffer() -> Result<()> {
+        let backend = TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend)?;
+        let app = App::new();
+        terminal.draw(|frame| render(frame, &app))?;
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("VIBING SWEEP"));
+        assert!(text.contains("Storage"));
+        Ok(())
     }
 }
